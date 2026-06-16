@@ -54,4 +54,21 @@ public class MouseLook : MonoBehaviour
         // Aplica rotação completa na câmera (pitch + yaw do player)
         transform.rotation = Quaternion.Euler(xRotation, playerBody.eulerAngles.y, 0f);
     }
+
+    void OnGUI()
+    {
+        // Desenha a bolinha (retícula) no centro da tela
+        float size = 6f;
+        float x = (Screen.width - size) / 2f;
+        float y = (Screen.height - size) / 2f;
+
+        // Estilo simples para desenhar a bolinha branca
+        GUIStyle style = new GUIStyle();
+        style.normal.background = Texture2D.whiteTexture;
+
+        Color oldColor = GUI.color;
+        GUI.color = new Color(1f, 1f, 1f, 0.8f); // Branco com opacidade de 80%
+        GUI.Box(new Rect(x, y, size, size), "", style);
+        GUI.color = oldColor;
+    }
 }

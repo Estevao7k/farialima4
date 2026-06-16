@@ -23,8 +23,15 @@ public class PlayerMovement : MonoBehaviour
 
     void Start()
     {
+        // Reduz o tamanho do personagem para ficar proporcional ao cenário
+        transform.localScale = new Vector3(0.8f, 0.8f, 0.8f);
+
         standingHeight = controller.height;
         standingCenterY = controller.center.y;
+        if (controller != null)
+        {
+            controller.radius = 0.22f; // Reduz o raio para passar pelas portas sem travar
+        }
     }
 
     void Update()
