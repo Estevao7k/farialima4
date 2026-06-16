@@ -9,9 +9,33 @@ public class OfficeReplicator : MonoBehaviour
     public GameObject secondDoor;          // O objeto "DoorWindow" (Porta B) para continuar a cadeia
     
     [Range(1, 10)]
-    public int replicaCount = 3;           // Quantidade de escritórios réplicas a criar em cadeia
+    public int replicaCount = 3;           // (Legado) Quantidade usada apenas pelo gerador do Editor
+
+    [Header("Geração Contínua")]
+    public float minScale = 0.9f;          // Fator mínimo de escala aleatória das salas
+    public float maxScale = 1.25f;         // Fator máximo de escala aleatória das salas
+    public bool scaleY = false;            // true = escala uniforme total (pode desnivelar piso/porta)
+    public int lookAhead = 1;              // Salas mantidas geradas à frente da sala atual
+    public int keepBehind = 1;             // Salas mantidas atrás da sala atual antes de remover
 
     private List<GameObject> activeReplicas = new List<GameObject>();
+
+    // Estado da cadeia dinâmica (índice 0 = sala original "Props")
+    private List<GameObject> chainRooms = new List<GameObject>();
+    private List<GameObject> chainExitDoors = new List<GameObject>();
+    private List<GameObject> chainCeilings = new List<GameObject>();
+    private List<RoomEntryTrigger> chainTriggers = new List<RoomEntryTrigger>();
+    private int currentRoomIndex = 0;
+
+    // Resultado da geração de uma única sala
+    private class SpawnResult
+    {
+        public GameObject office;
+        public GameObject exitDoor;    // nova porta de saída (DoorWindow do clone)
+        public GameObject ceiling;
+        public Vector3 entryDoorPos;   // posição mundial da Door destruída (p/ posicionar o trigger)
+        public Quaternion rotation;
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void OnSceneLoad()
@@ -60,17 +84,34 @@ public class OfficeReplicator : MonoBehaviour
             SetupInteractiveDoor(secondDoor);
         }
 
-        // Se as réplicas já foram geradas na cena através do Editor, elas já estão posicionadas
-        GameObject existingReplica = GameObject.Find("Props_Replica_1");
-        if (existingReplica != null)
+        // Remove qualquer cadeia "assada" na cena (via Editor) para gerar dinamicamente do zero
+        ClearActiveReplicas();
+
+        // Inicia a cadeia dinâmica: sala original como índice 0, e gera as primeiras salas à frente
+        InitializeChain();
+    }
+
+    void InitializeChain()
+    {
+        chainRooms.Clear();
+        chainExitDoors.Clear();
+        chainCeilings.Clear();
+        chainTriggers.Clear();
+        currentRoomIndex = 0;
+
+        // A saída da sala original é a abertura na parede oposta (WallDoorFlipped), não a porta da frente
+        Transform room0Exit = FindChildRecursive(officeParent.transform, "WallDoorFlipped");
+        if (room0Exit == null)
         {
-            Debug.Log("[OfficeReplicator] Cadeia de réplicas pré-existente na cena. Ativando portas...");
-            InitializeExistingInteractiveDoors();
-            return;
+            Debug.LogError("[OfficeReplicator] 'WallDoorFlipped' não encontrado no Props original — cadeia não pode ser gerada.");
         }
 
-        // Se não existe, gera a cadeia dinamicamente em tempo de execução
-        GenerateOfficeChain();
+        chainRooms.Add(officeParent);
+        chainExitDoors.Add(room0Exit != null ? room0Exit.gameObject : null);
+        chainCeilings.Add(null);
+        chainTriggers.Add(null);
+
+        EnsureRoomsAhead();
     }
 
     void SetupInteractiveDoor(GameObject door)
@@ -86,134 +127,197 @@ public class OfficeReplicator : MonoBehaviour
         interactive.openAngle = -120f; // Abre mais, liberando mais espaço de passagem
     }
 
-    void InitializeExistingInteractiveDoors()
+    // Gera UMA sala após 'currentOffice', conectando na abertura traseira 'exitConnector'
+    // (WallDoorFlipped da sala atual). Aplica escala aleatória.
+    // Retorna null se não houver 'Door' no clone (cadeia não pode continuar).
+    SpawnResult SpawnRoomAfter(GameObject currentOffice, GameObject exitConnector, int newIndex)
     {
-        GameObject[] allObjects = GameObject.FindObjectsOfType<GameObject>();
-        foreach (GameObject go in allObjects)
+        GameObject ceiling = FindCeiling();
+
+        // 1. Instancia o próximo escritório na cadeia
+        GameObject nextOffice = Instantiate(officeParent);
+        nextOffice.name = $"Props_Replica_{newIndex}";
+
+        // Escala aleatória (antes de calcular o alinhamento, que usa posições de mundo)
+        float f = Random.Range(minScale, maxScale);
+        Vector3 s = officeParent.transform.localScale;
+        nextOffice.transform.localScale = scaleY
+            ? s * f                                   // uniforme total (opcional)
+            : new Vector3(s.x * f, s.y, s.z * f);     // só footprint X/Z (padrão, seguro)
+
+        // Gera visões de arranha-céu na réplica
+        CreateSkyscraperViews(nextOffice);
+
+        // Duplica o teto e coloca como filho do novo escritório
+        GameObject nextCeiling = null;
+        if (ceiling != null)
         {
-            if (go.name == "Door" || go.name == "DoorWindow")
+            nextCeiling = Instantiate(ceiling);
+        }
+        else
+        {
+            GameObject ceilingPrefab = null;
+#if UNITY_EDITOR
+            ceilingPrefab = UnityEditor.AssetDatabase.LoadAssetAtPath<GameObject>("Assets/MarpaStudio/Built-In/Prefabs/Ceiling.prefab");
+#endif
+            if (ceilingPrefab != null)
             {
-                SetupInteractiveDoor(go);
+                nextCeiling = Instantiate(ceilingPrefab);
+            }
+        }
+
+        if (nextCeiling != null)
+        {
+            nextCeiling.name = $"Ceiling_Replica_{newIndex}";
+            nextCeiling.transform.parent = nextOffice.transform;
+
+            // Calcula a posição e rotação local do teto em relação ao Props pai
+            Vector3 ceilingLocalPos;
+            Quaternion ceilingLocalRot;
+
+            if (ceiling != null && IsInScene(ceiling))
+            {
+                ceilingLocalPos = officeParent.transform.InverseTransformPoint(ceiling.transform.position);
+                ceilingLocalRot = Quaternion.Inverse(officeParent.transform.rotation) * ceiling.transform.rotation;
+            }
+            else
+            {
+                ceilingLocalPos = officeParent.transform.InverseTransformPoint(officeParent.transform.position + Vector3.up * -0.021f);
+                ceilingLocalRot = Quaternion.Inverse(officeParent.transform.rotation);
+            }
+
+            // Aplica a mesma transformação relativa no clone
+            nextCeiling.transform.localPosition = ceilingLocalPos;
+            nextCeiling.transform.localRotation = ceilingLocalRot;
+        }
+
+        // 2. Encontra os conectores no clone:
+        //    - "Door": porta da frente (entrada da nova sala, fica na emenda com a anterior).
+        //    - "WallDoorFlipped": abertura na parede OPOSTA (saída para a próxima sala).
+        // O escritório só tem UMA porta ("Door"); o "DoorWindow" é apenas o vidro dela (filho).
+        // Por isso o encadeamento é de ponta a ponta: Door (frente) -> WallDoorFlipped (fundo).
+        Transform entryDoorT = FindChildRecursive(nextOffice.transform, "Door");
+        Transform nextExitT = FindChildRecursive(nextOffice.transform, "WallDoorFlipped");
+
+        if (entryDoorT == null)
+        {
+            Debug.LogError($"[OfficeReplicator] Porta 'Door' não encontrada no clone {newIndex}!");
+            if (nextCeiling != null) Destroy(nextCeiling);
+            Destroy(nextOffice);
+            return null;
+        }
+
+        // 3. Alinhamento "ponta a ponta" por conectores (usa posições de mundo -> robusto a escala
+        //    e independe de normais do mesh): encaixa a porta da frente da nova sala na abertura
+        //    traseira (exitConnector) da sala atual, de frente uma para a outra, com a nova sala
+        //    se estendendo para o lado oposto.
+        Vector3 curCenter = currentOffice.transform.position;
+        Vector3 curBackDir = exitConnector.transform.position - curCenter;
+        curBackDir.y = 0f; curBackDir.Normalize();
+
+        Vector3 newFrontDir = entryDoorT.position - nextOffice.transform.position;
+        newFrontDir.y = 0f; newFrontDir.Normalize();
+
+        // Gira a nova sala (apenas no eixo Y) para que a frente dela aponte de volta para a sala atual
+        float yawAngle = Vector3.SignedAngle(newFrontDir, -curBackDir, Vector3.up);
+        nextOffice.transform.rotation = Quaternion.AngleAxis(yawAngle, Vector3.up) * nextOffice.transform.rotation;
+
+        // Reposiciona para que a porta da frente coincida com a abertura traseira da sala atual
+        Vector3 delta = exitConnector.transform.position - entryDoorT.position;
+        nextOffice.transform.position += delta;
+
+        // Posição mundial da porta de entrada (emenda) para posicionar o trigger
+        Vector3 entryDoorPos = entryDoorT.position;
+
+        // 4. Limpa sobreposições exatas de paredes e objetos na divisa
+        RemoveOverlappingObjects(currentOffice, nextOffice);
+
+        // 5. A porta da frente da nova sala (na emenda) vira interativa
+        SetupInteractiveDoor(entryDoorT.gameObject);
+
+        // Próxima saída = abertura traseira (WallDoorFlipped) da nova sala
+        GameObject newExitDoor = nextExitT != null ? nextExitT.gameObject : null;
+
+        // Garante colisores nas novas lâmpadas e tetos
+        FixLampColliders();
+        FixCeilingColliders();
+
+        return new SpawnResult
+        {
+            office = nextOffice,
+            exitDoor = newExitDoor,
+            ceiling = nextCeiling,
+            entryDoorPos = entryDoorPos,
+            rotation = nextOffice.transform.rotation
+        };
+    }
+
+    // Garante que existam 'lookAhead' salas geradas à frente da sala atual do jogador
+    void EnsureRoomsAhead()
+    {
+        while (chainRooms.Count - 1 < currentRoomIndex + lookAhead)
+        {
+            int lastIdx = chainRooms.Count - 1;
+            GameObject curr = chainRooms[lastIdx];
+            GameObject exitDoor = chainExitDoors[lastIdx];
+
+            // Sem sala/porta válida na ponta da cadeia: não dá pra continuar
+            if (curr == null || exitDoor == null) break;
+
+            int newIndex = chainRooms.Count;
+            SpawnResult r = SpawnRoomAfter(curr, exitDoor, newIndex);
+            if (r == null) break;
+
+            chainRooms.Add(r.office);
+            chainExitDoors.Add(r.exitDoor); // pode ser null (sala sem Porta B encerra a cadeia)
+            chainCeilings.Add(r.ceiling);
+            chainTriggers.Add(AddRoomTrigger(newIndex, r.entryDoorPos, r.rotation, r.office));
+        }
+    }
+
+    // Chamado pelo RoomEntryTrigger quando o jogador entra na sala 'index'
+    public void OnPlayerEnteredRoom(int index)
+    {
+        currentRoomIndex = Mathf.Max(currentRoomIndex, index);
+        EnsureRoomsAhead();
+        CullBehind();
+    }
+
+    // Remove salas (com seu teto e trigger, que são filhos) muito atrás do jogador
+    void CullBehind()
+    {
+        int cullMax = currentRoomIndex - keepBehind - 1;
+        // Começa em 1: a sala original (índice 0) é o template de clonagem e nunca é destruída
+        for (int i = 1; i <= cullMax && i < chainRooms.Count; i++)
+        {
+            if (chainRooms[i] != null)
+            {
+                Destroy(chainRooms[i]); // teto e trigger são filhos -> destruídos junto
+                chainRooms[i] = null;
+                chainExitDoors[i] = null;
+                chainCeilings[i] = null;
+                chainTriggers[i] = null;
             }
         }
     }
 
-    public void GenerateOfficeChain()
+    // Cria o trigger de entrada na emenda da sala 'index' (filho da sala -> some no cull)
+    RoomEntryTrigger AddRoomTrigger(int index, Vector3 worldPos, Quaternion rot, GameObject parentRoom)
     {
-        ClearActiveReplicas();
+        GameObject trig = new GameObject($"RoomTrigger_{index}");
+        trig.transform.position = worldPos;
+        trig.transform.rotation = rot;
+        trig.transform.SetParent(parentRoom.transform, true); // mantém posição mundial
 
-        GameObject currentOffice = officeParent;
-        GameObject exitDoor = connectingDoor; // O ponto de saída do escritório atual
-        GameObject ceiling = FindCeiling();
+        BoxCollider box = trig.AddComponent<BoxCollider>();
+        box.isTrigger = true;
+        box.size = new Vector3(3f, 3f, 1.5f);
+        box.center = new Vector3(0f, 1.5f, 0f); // eleva para cobrir a altura do jogador
 
-        for (int i = 0; i < replicaCount; i++)
-        {
-            // 1. Instancia o próximo escritório na cadeia
-            GameObject nextOffice = Instantiate(officeParent);
-            nextOffice.name = $"Props_Replica_{i + 1}";
-            activeReplicas.Add(nextOffice);
-
-            // Gera visões de arranha-céu na réplica
-            CreateSkyscraperViews(nextOffice);
-
-            // Duplica o teto e coloca como filho do novo escritório
-            GameObject nextCeiling = null;
-            if (ceiling != null)
-            {
-                nextCeiling = Instantiate(ceiling);
-            }
-            else
-            {
-                GameObject ceilingPrefab = null;
-#if UNITY_EDITOR
-                ceilingPrefab = UnityEditor.AssetDatabase.LoadAssetAtPath<GameObject>("Assets/MarpaStudio/Built-In/Prefabs/Ceiling.prefab");
-#endif
-                if (ceilingPrefab != null)
-                {
-                    nextCeiling = Instantiate(ceilingPrefab);
-                }
-            }
-
-            if (nextCeiling != null)
-            {
-                nextCeiling.name = $"Ceiling_Replica_{i + 1}";
-                nextCeiling.transform.parent = nextOffice.transform;
-                activeReplicas.Add(nextCeiling);
-
-                // Calcula a posição e rotação local do teto em relação ao Props pai
-                Vector3 ceilingLocalPos;
-                Quaternion ceilingLocalRot;
-
-                if (ceiling != null && IsInScene(ceiling))
-                {
-                    ceilingLocalPos = officeParent.transform.InverseTransformPoint(ceiling.transform.position);
-                    ceilingLocalRot = Quaternion.Inverse(officeParent.transform.rotation) * ceiling.transform.rotation;
-                }
-                else
-                {
-                    ceilingLocalPos = officeParent.transform.InverseTransformPoint(officeParent.transform.position + Vector3.up * -0.021f);
-                    ceilingLocalRot = Quaternion.Inverse(officeParent.transform.rotation);
-                }
-
-                // Aplica a mesma transformação relativa no clone
-                nextCeiling.transform.localPosition = ceilingLocalPos;
-                nextCeiling.transform.localRotation = ceilingLocalRot;
-            }
-
-            // 2. Encontra as portas no clone
-            Transform clonedDoorATransform = FindChildRecursive(nextOffice.transform, "Door");
-            Transform clonedDoorBTransform = FindChildRecursive(nextOffice.transform, "DoorWindow");
-
-            if (clonedDoorATransform == null)
-            {
-                Debug.LogError($"[OfficeReplicator] Porta 'Door' não encontrada no clone {i + 1}!");
-                break;
-            }
-
-            GameObject clonedDoorA = clonedDoorATransform.gameObject;
-
-            // 3. Encontra a parede de vão correspondente
-            GameObject exitWall = FindClosestWallToInHierarchy(exitDoor, currentOffice.transform);
-            GameObject entryWall = FindClosestWallToInHierarchy(clonedDoorA, nextOffice.transform);
-
-            // 4. Alinhamento Matemático Correto no Espaço Global (Mundo Y)
-            Quaternion cloneRotation = Quaternion.Euler(0f, 180f, 0f) * currentOffice.transform.rotation;
-            
-            // Calcula o vetor de offset do entryWall em relação à raiz original e rotaciona-o
-            Vector3 refOffset = entryWall.transform.position - nextOffice.transform.position;
-            Vector3 rotatedOffset = cloneRotation * Quaternion.Inverse(nextOffice.transform.rotation) * refOffset;
-
-            // Posição final do clone
-            Vector3 clonePosition = exitWall.transform.position - rotatedOffset;
-
-            nextOffice.transform.rotation = cloneRotation;
-            nextOffice.transform.position = clonePosition;
-
-            // 5. Destrói a porta de entrada física do clone para usar a porta do anterior
-            Destroy(clonedDoorA);
-
-            // 6. Limpa sobreposições exatas de paredes e objetos no portal
-            RemoveOverlappingObjects(currentOffice, nextOffice);
-
-            // Configura a porta atual de saída
-            SetupInteractiveDoor(exitDoor);
-
-            // 7. Prepara para a próxima iteração
-            currentOffice = nextOffice;
-            if (clonedDoorBTransform != null)
-            {
-                exitDoor = clonedDoorBTransform.gameObject;
-                SetupInteractiveDoor(exitDoor);
-            }
-            else
-            {
-                break; // Sem Porta B, termina a cadeia
-            }
-        }
-
-        // Garante que todas as lâmpadas e tetos nas novas réplicas tenham colisor
-        FixLampColliders();
-        FixCeilingColliders();
+        RoomEntryTrigger ret = trig.AddComponent<RoomEntryTrigger>();
+        ret.manager = this;
+        ret.roomIndex = index;
+        return ret;
     }
 
     void ClearActiveReplicas()
@@ -227,11 +331,11 @@ public class OfficeReplicator : MonoBehaviour
         }
         activeReplicas.Clear();
 
-        // Destrói tetos réplicas soltos
+        // Destrói réplicas e tetos "assados" na cena (via Editor) que ficam por nome
         GameObject[] allObjects = GameObject.FindObjectsOfType<GameObject>();
         foreach (GameObject go in allObjects)
         {
-            if (go.name.StartsWith("Ceiling_Replica_"))
+            if (go.name.StartsWith("Ceiling_Replica_") || go.name.StartsWith("Props_Replica_"))
             {
                 Destroy(go);
             }

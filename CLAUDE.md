@@ -11,7 +11,8 @@ Unity project for a university course (Jogos 2). First-person character controll
 - Unity 6 project (open via Unity Hub)
 - Uses the **legacy Input Manager** (`Input.GetAxis`) for player input, despite the Input System package being installed
 - Solution file: `Jogos-2.slnx`
-- Single scene: `Assets/Scenes/SampleScene.unity`
+- Main/active scene: `Assets/MarpaStudio/DemoScene/DemoScene.unity` — this is where the office (`Props`), the `Door`/`DoorWindow` doors, and the player live. **Run/test the game from here.**
+- `Assets/Scenes/SampleScene.unity` is essentially empty (only a light and camera) and is **not** the gameplay scene.
 
 ## Architecture
 

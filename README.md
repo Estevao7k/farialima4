@@ -2,6 +2,9 @@
 
 Este guia explica como clonar e rodar o projeto corretamente no seu computador (Windows).
 
+> 📖 Para a **documentação dos sistemas de gameplay** (geração de salas, jumpscare, portas,
+> scripts e parâmetros), veja [DOCUMENTACAO.md](DOCUMENTACAO.md).
+
 ---
 
 ## 📋 Pré-requisitos
