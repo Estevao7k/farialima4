@@ -14,9 +14,11 @@ public class OfficeReplicator : MonoBehaviour
     [Header("Geração Contínua")]
     public float minScale = 0.9f;          // Fator mínimo de escala aleatória das salas
     public float maxScale = 1.25f;         // Fator máximo de escala aleatória das salas
-    public bool scaleY = false;            // true = escala uniforme total (pode desnivelar piso/porta)
     public int lookAhead = 1;              // Salas mantidas geradas à frente da sala atual
     public int keepBehind = 1;             // Salas mantidas atrás da sala atual antes de remover
+
+    // Altura mundial do piso da sala original — usada para nivelar o piso de todas as salas
+    private float baseFloorY = 0f;
 
     private List<GameObject> activeReplicas = new List<GameObject>();
 
@@ -99,11 +101,17 @@ public class OfficeReplicator : MonoBehaviour
         chainTriggers.Clear();
         currentRoomIndex = 0;
 
-        // A saída da sala original é a abertura na parede oposta (WallDoorFlipped), não a porta da frente
-        Transform room0Exit = FindChildRecursive(officeParent.transform, "WallDoorFlipped");
+        // Altura do piso da sala original — todas as salas serão niveladas nesta altura
+        Transform room0Floor = FindChildRecursive(officeParent.transform, "Floor");
+        baseFloorY = room0Floor != null ? room0Floor.position.y : 0f;
+
+        // A sala só tem UMA parede com porta (a da frente). O encadeamento conecta a parede da
+        // porta (WallDoor) da sala atual à parede traseira (PlainWall) da próxima — esta última é
+        // removida para liberar a passagem. Por isso o conector de saída é a parede da frente.
+        Transform room0Exit = FindChildRecursive(officeParent.transform, "WallDoor");
         if (room0Exit == null)
         {
-            Debug.LogError("[OfficeReplicator] 'WallDoorFlipped' não encontrado no Props original — cadeia não pode ser gerada.");
+            Debug.LogError("[OfficeReplicator] 'WallDoor' não encontrado no Props original — cadeia não pode ser gerada.");
         }
 
         chainRooms.Add(officeParent);
@@ -127,9 +135,9 @@ public class OfficeReplicator : MonoBehaviour
         interactive.openAngle = -120f; // Abre mais, liberando mais espaço de passagem
     }
 
-    // Gera UMA sala após 'currentOffice', conectando na abertura traseira 'exitConnector'
-    // (WallDoorFlipped da sala atual). Aplica escala aleatória.
-    // Retorna null se não houver 'Door' no clone (cadeia não pode continuar).
+    // Gera UMA sala após 'currentOffice', conectando a parede traseira (PlainWall) da nova sala
+    // na parede da porta (WallDoor / 'exitConnector') da sala atual, por translação pura.
+    // Aplica escala uniforme aleatória e nivela o piso. Retorna null se faltarem conectores.
     SpawnResult SpawnRoomAfter(GameObject currentOffice, GameObject exitConnector, int newIndex)
     {
         GameObject ceiling = FindCeiling();
@@ -138,12 +146,10 @@ public class OfficeReplicator : MonoBehaviour
         GameObject nextOffice = Instantiate(officeParent);
         nextOffice.name = $"Props_Replica_{newIndex}";
 
-        // Escala aleatória (antes de calcular o alinhamento, que usa posições de mundo)
+        // Escala UNIFORME aleatória: o pivô do Props é rotacionado, então escala não-uniforme
+        // (só X/Z) distorceria a sala (cisalhamento). Uniforme preserva os ângulos retos.
         float f = Random.Range(minScale, maxScale);
-        Vector3 s = officeParent.transform.localScale;
-        nextOffice.transform.localScale = scaleY
-            ? s * f                                   // uniforme total (opcional)
-            : new Vector3(s.x * f, s.y, s.z * f);     // só footprint X/Z (padrão, seguro)
+        nextOffice.transform.localScale = officeParent.transform.localScale * f;
 
         // Gera visões de arranha-céu na réplica
         CreateSkyscraperViews(nextOffice);
@@ -192,51 +198,47 @@ public class OfficeReplicator : MonoBehaviour
         }
 
         // 2. Encontra os conectores no clone:
-        //    - "Door": porta da frente (entrada da nova sala, fica na emenda com a anterior).
-        //    - "WallDoorFlipped": abertura na parede OPOSTA (saída para a próxima sala).
-        // O escritório só tem UMA porta ("Door"); o "DoorWindow" é apenas o vidro dela (filho).
-        // Por isso o encadeamento é de ponta a ponta: Door (frente) -> WallDoorFlipped (fundo).
-        Transform entryDoorT = FindChildRecursive(nextOffice.transform, "Door");
-        Transform nextExitT = FindChildRecursive(nextOffice.transform, "WallDoorFlipped");
+        //    - "WallDoor": parede da frente (tem a porta) -> saída desta sala para a PRÓXIMA.
+        //    - "PlainWall": parede traseira sólida -> entrada (vinda da sala atual); será REMOVIDA.
+        //    - "Door": a porta da frente, que vira interativa (saída para a próxima sala).
+        //    - "Floor": piso, usado para nivelar a sala.
+        Transform frontWallT = FindChildRecursive(nextOffice.transform, "WallDoor");
+        Transform backWallT = FindChildRecursive(nextOffice.transform, "PlainWall");
+        Transform doorT = FindChildRecursive(nextOffice.transform, "Door");
+        Transform floorT = FindChildRecursive(nextOffice.transform, "Floor");
 
-        if (entryDoorT == null)
+        if (frontWallT == null || backWallT == null)
         {
-            Debug.LogError($"[OfficeReplicator] Porta 'Door' não encontrada no clone {newIndex}!");
+            Debug.LogError($"[OfficeReplicator] Conectores 'WallDoor'/'PlainWall' não encontrados no clone {newIndex}!");
             if (nextCeiling != null) Destroy(nextCeiling);
             Destroy(nextOffice);
             return null;
         }
 
-        // 3. Alinhamento "ponta a ponta" por conectores (usa posições de mundo -> robusto a escala
-        //    e independe de normais do mesh): encaixa a porta da frente da nova sala na abertura
-        //    traseira (exitConnector) da sala atual, de frente uma para a outra, com a nova sala
-        //    se estendendo para o lado oposto.
-        Vector3 curCenter = currentOffice.transform.position;
-        Vector3 curBackDir = exitConnector.transform.position - curCenter;
-        curBackDir.y = 0f; curBackDir.Normalize();
-
-        Vector3 newFrontDir = entryDoorT.position - nextOffice.transform.position;
-        newFrontDir.y = 0f; newFrontDir.Normalize();
-
-        // Gira a nova sala (apenas no eixo Y) para que a frente dela aponte de volta para a sala atual
-        float yawAngle = Vector3.SignedAngle(newFrontDir, -curBackDir, Vector3.up);
-        nextOffice.transform.rotation = Quaternion.AngleAxis(yawAngle, Vector3.up) * nextOffice.transform.rotation;
-
-        // Reposiciona para que a porta da frente coincida com a abertura traseira da sala atual
-        Vector3 delta = exitConnector.transform.position - entryDoorT.position;
+        // 3. Alinhamento por TRANSLAÇÃO PURA (sem rotação -> todas as salas mantêm a mesma
+        //    orientação, formando um corredor reto). Usa posições de mundo (robusto a escala):
+        //    - X/Z: encaixa a parede traseira (PlainWall) da nova sala na parede da porta
+        //      (WallDoor / exitConnector) da sala atual. A nova sala se estende para o lado oposto.
+        //    - Y: nivela o piso da nova sala na altura do piso da sala original (baseFloorY),
+        //      evitando degraus entre salas mesmo com escala uniforme diferente.
+        Vector3 delta;
+        delta.x = exitConnector.transform.position.x - backWallT.position.x;
+        delta.z = exitConnector.transform.position.z - backWallT.position.z;
+        delta.y = baseFloorY - (floorT != null ? floorT.position.y : nextOffice.transform.position.y);
         nextOffice.transform.position += delta;
 
-        // Posição mundial da porta de entrada (emenda) para posicionar o trigger
-        Vector3 entryDoorPos = entryDoorT.position;
+        // Posição mundial da emenda (parede da porta da sala atual) para posicionar o trigger
+        Vector3 entryDoorPos = exitConnector.transform.position;
 
-        // 4. Limpa sobreposições exatas de paredes e objetos na divisa
-        RemoveOverlappingObjects(currentOffice, nextOffice);
+        // 4. Remove a parede traseira (PlainWall) da nova sala para liberar a passagem vinda da
+        //    sala atual (a parede da porta da sala atual fica na emenda).
+        Destroy(backWallT.gameObject);
 
-        // 5. A porta da frente da nova sala (na emenda) vira interativa
-        SetupInteractiveDoor(entryDoorT.gameObject);
+        // 5. A porta da frente da nova sala vira interativa (é a saída para a próxima sala)
+        if (doorT != null) SetupInteractiveDoor(doorT.gameObject);
 
-        // Próxima saída = abertura traseira (WallDoorFlipped) da nova sala
-        GameObject newExitDoor = nextExitT != null ? nextExitT.gameObject : null;
+        // Próxima saída = parede da frente (WallDoor) desta nova sala
+        GameObject newExitDoor = frontWallT.gameObject;
 
         // Garante colisores nas novas lâmpadas e tetos
         FixLampColliders();
@@ -306,12 +308,13 @@ public class OfficeReplicator : MonoBehaviour
     {
         GameObject trig = new GameObject($"RoomTrigger_{index}");
         trig.transform.position = worldPos;
-        trig.transform.rotation = rot;
+        // Alinhado ao mundo (o corredor é alinhado aos eixos); ignora o tilt do pivô do Props
+        trig.transform.rotation = Quaternion.identity;
         trig.transform.SetParent(parentRoom.transform, true); // mantém posição mundial
 
         BoxCollider box = trig.AddComponent<BoxCollider>();
         box.isTrigger = true;
-        box.size = new Vector3(3f, 3f, 1.5f);
+        box.size = new Vector3(10f, 3f, 2f); // cobre toda a largura do vão da porta na emenda
         box.center = new Vector3(0f, 1.5f, 0f); // eleva para cobrir a altura do jogador
 
         RoomEntryTrigger ret = trig.AddComponent<RoomEntryTrigger>();

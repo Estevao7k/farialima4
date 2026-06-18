@@ -46,39 +46,53 @@ geradas **sob demanda** conforme o player avança.
 3. Cada sala gerada recebe um `RoomEntryTrigger` na emenda. Quando o player o atravessa,
    `OnPlayerEnteredRoom()` gera a próxima sala e remove as antigas (`CullBehind`).
 
-### Conexão "de ponta a ponta"
+### Geometria real da sala
 
-O escritório tem **uma única porta** (`Door`) — o `DoorWindow` é apenas o **vidro** dela
-(objeto filho), **não** uma segunda porta. A abertura na **parede oposta** é o
-**`WallDoorFlipped`** (parede com furo de porta, do lado contrário ao `Door`).
+O escritório tem **uma única parede com porta** — a parede da **frente**:
 
-A cadeia conecta, portanto:
+| Parede | Objeto | Posição (mundo) |
+|---|---|---|
+| Frente (porta) | `WallDoor` + `Door` | `z ≈ -4.9` (centro `x=0`, porta em `x ≈ -3.2`) |
+| Fundo (sólida) | `PlainWall` | `z ≈ +5.1` |
+| Esquerda (janela) | `WallWindow` | `x ≈ -5.0` |
+| Direita (sólida) | `PlainWall (1)` | `x ≈ +5.0` |
+
+> ⚠️ `WallDoorFlipped` **não** é uma abertura na parede oposta — é apenas a variante
+> espelhada da **mesma** parede da frente, co-localizada com `WallDoor`/`Door`. E `DoorWindow`
+> é só o **vidro** da porta (filho de `Door`). Ou seja: **só existe uma porta, na frente.**
+
+### Conexão das salas
+
+Como só há uma porta, a cadeia conecta a **parede da porta** (`WallDoor`) da sala atual à
+**parede traseira** (`PlainWall`) da sala seguinte — e **remove essa parede traseira** para
+liberar a passagem:
 
 ```
-[Sala N]  Door (frente) ───────── WallDoorFlipped (fundo)  →  encaixa na  →  Door (frente) [Sala N+1]
+... [Sala N+1]  (fundo removido) ║ WallDoor+Door [Sala N] ║ (fundo removido) [Sala N-1] ...
+        corredor cresce em -z  ◄── porta ── porta ──►
 ```
 
-- A **entrada** de cada sala nova é sua porta `Door` (vira interativa, na emenda).
-- A **saída** de cada sala é seu `WallDoorFlipped` (abertura na parede oposta).
-- O player atravessa o furo do `WallDoorFlipped` da sala atual, encontra a `Door` (fechada)
-  da próxima sala na emenda, abre com **E** e segue — sempre em linha reta.
+- A **saída** de cada sala é sua porta da frente (`Door`, vira interativa).
+- A **entrada** de cada sala (a parede `PlainWall` do fundo) é **removida**, ficando aberta.
+- Na emenda fica a parede da porta da sala anterior: o player abre a `Door` com **E** e entra
+  na sala seguinte (cujo fundo está aberto). Sempre em linha reta.
 
-### Alinhamento por conector (robusto)
+### Alinhamento por translação pura (robusto)
 
-O encaixe usa **posições de mundo**, não um flip fixo de ângulo: calcula a direção
-frente↔fundo de cada sala e gira a nova sala **somente no eixo Y** para as aberturas ficarem de
-frente uma para a outra, depois encaixa a posição exatamente
-(`entryDoor.position == exitConnector.position`). Isso:
+O encaixe usa **posições de mundo** e **somente translação** (sem rotação), então todas as
+salas mantêm a mesma orientação e formam um corredor reto:
 
-- funciona com **qualquer escala** de sala;
-- não depende de adivinhar as normais do mesh;
-- garante que as salas **não se sobreponham** (cada uma se estende para o lado oposto da emenda).
+- **X/Z:** desloca a nova sala para que sua `PlainWall` traseira coincida com a `WallDoor` da
+  sala atual; a nova sala se estende para o lado oposto (sem sobreposição).
+- **Y:** nivela o piso da nova sala na altura do piso da sala original (`baseFloorY`), evitando
+  degraus mesmo quando as salas têm escalas diferentes.
 
 ### Tamanho aleatório
 
-Cada sala recebe um fator de escala aleatório (`Random.Range(minScale, maxScale)`).
-Por padrão escala **apenas X/Z** (footprint), mantendo Y=1 — assim o **piso fica nivelado** e a
-**porta continua passável**. `scaleY = true` ativa escala uniforme total (pode desnivelar piso/porta).
+Cada sala recebe um fator de escala **uniforme** aleatório (`Random.Range(minScale, maxScale)`,
+aplicado em X, Y e Z igualmente). A escala **precisa ser uniforme** porque o pivô do `Props` é
+rotacionado — escala não-uniforme (só X/Z) distorceria a sala (cisalhamento). O nivelamento de
+piso (acima) compensa a mudança de altura, mantendo o chão sempre no mesmo nível.
 
 ### Limpeza de salas antigas (performance)
 
@@ -89,8 +103,7 @@ A sala **original (índice 0) nunca é destruída** — ela é o template de clo
 
 | Campo | Padrão | Descrição |
 |---|---|---|
-| `minScale` / `maxScale` | `0.9` / `1.25` | Faixa do fator de escala aleatória por sala. |
-| `scaleY` | `false` | `true` = escala uniforme (X,Y,Z). `false` = só X/Z (recomendado). |
+| `minScale` / `maxScale` | `0.9` / `1.25` | Faixa do fator de escala **uniforme** aleatória por sala. |
 | `lookAhead` | `1` | Quantas salas manter geradas à frente da atual. |
 | `keepBehind` | `1` | Quantas salas manter atrás da atual antes de remover. |
 | `replicaCount` | `3` | (Legado) usado apenas pela ferramenta de Editor. |
@@ -155,19 +168,18 @@ A detecção do player usa o mesmo critério das portas:
 2. Ande para frente e atravesse as portas em sequência.
 3. **Esperado:** sala após sala, em linha reta; cada uma com porta para continuar; paredes sem
    sobreposição; salas com **tamanhos variados**; salas muito atrás são removidas.
-4. **Console:** sem `NullReferenceException`; sem erro "Porta 'Door' não encontrada" ou
-   "'WallDoorFlipped' não encontrado".
+4. **Console:** sem `NullReferenceException`; sem erro
+   "Conectores 'WallDoor'/'PlainWall' não encontrados".
 
 ---
 
 ## ⚠️ Limitações conhecidas / ajustes
 
-- **Premissa de geometria:** assume-se que `WallDoorFlipped` está na parede **oposta** ao
-  `Door`. Se as salas saírem tortas/sobrepostas, o conector de saída precisa ser trocado
-  (candidatos: `WallDoor`, `WallWindow`) ou a direção invertida.
-- **Emenda com escalas diferentes:** salas vizinhas de tamanhos diferentes podem ter um leve
-  descasamento cosmético no vão, e uma parede dupla na divisa (o `WallDoorFlipped` da sala
-  atual + o `WallDoor` da próxima). Ambas têm furo alinhado → passável. Reduza a faixa de escala
-  (ex: `0.95`–`1.15`) para emendas mais limpas.
+- **Emenda com escalas diferentes:** salas vizinhas de tamanhos diferentes têm larguras/alturas
+  diferentes, então as paredes laterais e o teto podem ter um leve descasamento cosmético na
+  divisa (um pequeno degrau na linha da parede ou no forro). O piso é sempre nivelado e a
+  passagem é garantida. Reduza a faixa de escala (ex: `0.95`–`1.15`) para emendas mais limpas.
+- **Escala uniforme obrigatória:** por causa do pivô rotacionado do `Props`, a escala é sempre
+  uniforme (X=Y=Z). Escala não-uniforme distorceria a sala.
 - **Travar na passagem:** se o player travar, confira que os triggers estão como *Is Trigger* e
   que a faixa de escala não está extrema.
