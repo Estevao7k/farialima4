@@ -1,5 +1,6 @@
 using UnityEngine;
 using System.Collections.Generic;
+using UnityEngine.SceneManagement;
 
 public class OfficeReplicator : MonoBehaviour
 {
@@ -12,13 +13,33 @@ public class OfficeReplicator : MonoBehaviour
     public int replicaCount = 3;           // (Legado) Quantidade usada apenas pelo gerador do Editor
 
     [Header("Geração Contínua")]
-    public float minScale = 0.9f;          // Fator mínimo de escala aleatória das salas
-    public float maxScale = 1.25f;         // Fator máximo de escala aleatória das salas
+    public float minScale = 0.8f;          // Fator mínimo de escala aleatória das salas (footprint)
+    public float maxScale = 1.5f;          // Fator máximo de escala aleatória das salas (footprint)
     public int lookAhead = 1;              // Salas mantidas geradas à frente da sala atual
     public int keepBehind = 1;             // Salas mantidas atrás da sala atual antes de remover
 
-    // Altura mundial do piso da sala original — usada para nivelar o piso de todas as salas
+    [Header("Corredores entre salas")]
+    public float minComprimentoCorredor = 4f;   // comprimento mínimo do corredor
+    public float maxComprimentoCorredor = 9f;    // comprimento máximo do corredor
+    public float espessuraCorredor = 0.2f;       // espessura de piso/teto/parede do corredor
+
+    [Header("Variação de Salas")]
+    [Range(0f, 0.6f)]
+    public float chanceRemoverMovel = 0.3f;      // chance de ocultar cada cluster de móvel (varia layout)
+
+    [Header("Debug")]
+    public bool mostrarDebug = true;             // painel na tela com o estado da cadeia de salas
+
+    // Dimensões base da sala original (largura X, altura Y) para dimensionar o corredor
     private float baseFloorY = 0f;
+    private float baseLarguraSala = 10f;
+    private float baseAlturaSala = 3f;
+
+    // Bake de NavMesh em runtime (para a IA dos demônios)
+    private NavMeshRuntime navRuntime;
+
+    // Garante configuração única no primeiro carregamento (Start) e reconfiguração em reloads
+    private bool jaConfigurou = false;
 
     private List<GameObject> activeReplicas = new List<GameObject>();
 
@@ -26,6 +47,7 @@ public class OfficeReplicator : MonoBehaviour
     private List<GameObject> chainRooms = new List<GameObject>();
     private List<GameObject> chainExitDoors = new List<GameObject>();
     private List<GameObject> chainCeilings = new List<GameObject>();
+    private List<GameObject> chainCorridors = new List<GameObject>(); // corredor de ENTRADA de cada sala
     private List<RoomEntryTrigger> chainTriggers = new List<RoomEntryTrigger>();
     private int currentRoomIndex = 0;
 
@@ -33,23 +55,79 @@ public class OfficeReplicator : MonoBehaviour
     private class SpawnResult
     {
         public GameObject office;
-        public GameObject exitDoor;    // nova porta de saída (DoorWindow do clone)
+        public GameObject exitDoor;    // parede da frente (WallDoor) do clone -> saída p/ próxima
         public GameObject ceiling;
-        public Vector3 entryDoorPos;   // posição mundial da Door destruída (p/ posicionar o trigger)
+        public GameObject corridor;    // corredor de ENTRADA desta sala (entre ela e a anterior)
+        public Vector3 entryDoorPos;   // posição mundial da emenda (p/ posicionar o trigger)
         public Quaternion rotation;
     }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void OnSceneLoad()
     {
-        // Cria um gerenciador de duplicação dinamicamente ao iniciar o jogo
+        // Se já existe um OfficeReplicator na cena (colocado pelo dev para ajustar parâmetros no
+        // Inspector), usa esse e não cria outro. Caso contrário, cria um gerenciador com os padrões.
+        if (FindObjectOfType<OfficeReplicator>() != null) return;
+
         GameObject manager = new GameObject("OfficeReplicatorManager");
         manager.AddComponent<OfficeReplicator>();
         DontDestroyOnLoad(manager);
     }
 
+    // Singleton: garante UM único gerenciador (evita gerar salas em dobro/sobrepostas)
+    private static OfficeReplicator instancia;
+
+    void Awake()
+    {
+        if (instancia != null && instancia != this)
+        {
+            Destroy(gameObject);
+            return;
+        }
+        instancia = this;
+    }
+
+    void OnEnable()
+    {
+        // Reconfigura a cadeia ao recarregar a fase (ex.: após a morte). O Start cobre o 1º load.
+        SceneManager.sceneLoaded += AoCarregarCena;
+    }
+
+    void OnDisable()
+    {
+        SceneManager.sceneLoaded -= AoCarregarCena;
+    }
+
+    void AoCarregarCena(Scene cena, LoadSceneMode modo)
+    {
+        // Só reconfigura em reloads (o 1º carregamento é tratado pelo Start)
+        if (jaConfigurou) ConfigurarCena();
+    }
+
     void Start()
     {
+        ConfigurarCena();
+    }
+
+    void ConfigurarCena()
+    {
+        // Referências da cena podem estar destruídas após um reload — sempre re-encontra
+        officeParent = GameObject.Find("Props");
+        connectingDoor = GameObject.Find("Door");
+        secondDoor = GameObject.Find("DoorWindow");
+
+        if (officeParent == null || connectingDoor == null)
+        {
+            // Cena sem o escritório (ex.: SampleScene) — não há o que gerar
+            return;
+        }
+
+        jaConfigurou = true;
+
+        // Sanitiza parâmetros: se uma instância serializada antiga deste componente trouxe campos
+        // zerados (campos adicionados depois da última serialização viram 0), força valores válidos.
+        SanitizarParametros();
+
         // 1. Corrige colisores nas paredes, lâmpadas e tetos
         FixWallColliders();
         FixLampColliders();
@@ -57,16 +135,6 @@ public class OfficeReplicator : MonoBehaviour
 
         // 2. Remove as luzes antigas
         RemoveOldLights();
-
-        if (officeParent == null) officeParent = GameObject.Find("Props");
-        if (connectingDoor == null) connectingDoor = GameObject.Find("Door");
-        if (secondDoor == null) secondDoor = GameObject.Find("DoorWindow");
-
-        if (officeParent == null || connectingDoor == null)
-        {
-            Destroy(gameObject);
-            return;
-        }
 
         // Restaura as janelas ausentes no escritório principal
         RestoreMissingWindows(officeParent);
@@ -80,11 +148,20 @@ public class OfficeReplicator : MonoBehaviour
         // Gera visões de arranha-céu no escritório principal
         CreateSkyscraperViews(officeParent);
 
+        // Remove os tiles de piso EXTRAS (Floor (1), Floor (2)...) que se estendem para fora das
+        // paredes e duplicariam/conflitariam com o piso do corredor e das salas vizinhas.
+        // Feito ANTES de clonar -> todas as réplicas já nascem sem esses tiles.
+        RemoverPisosExtras(officeParent);
+
         // Configura a porta B original se existir
         if (secondDoor != null)
         {
             SetupInteractiveDoor(secondDoor);
         }
+
+        // Garante o componente de bake de NavMesh em runtime
+        if (navRuntime == null) navRuntime = GetComponent<NavMeshRuntime>();
+        if (navRuntime == null) navRuntime = gameObject.AddComponent<NavMeshRuntime>();
 
         // Remove qualquer cadeia "assada" na cena (via Editor) para gerar dinamicamente do zero
         ClearActiveReplicas();
@@ -93,17 +170,76 @@ public class OfficeReplicator : MonoBehaviour
         InitializeChain();
     }
 
+    // Garante valores válidos mesmo se uma instância serializada antiga trouxe campos zerados.
+    void SanitizarParametros()
+    {
+        if (maxScale < 0.1f) maxScale = 1.5f;
+        if (minScale < 0.1f) minScale = 0.8f;
+        if (minScale > maxScale) { float t = minScale; minScale = maxScale; maxScale = t; }
+
+        if (maxComprimentoCorredor < 0.5f) maxComprimentoCorredor = 9f;
+        if (minComprimentoCorredor < 0.5f) minComprimentoCorredor = 4f;
+        if (minComprimentoCorredor > maxComprimentoCorredor) minComprimentoCorredor = maxComprimentoCorredor;
+
+        if (espessuraCorredor < 0.01f) espessuraCorredor = 0.2f;
+        if (lookAhead < 1) lookAhead = 1;
+        if (keepBehind < 0) keepBehind = 1;
+        if (chanceRemoverMovel < 0f) chanceRemoverMovel = 0.3f;
+    }
+
+    // Desativa os tiles de piso extras ("Floor (1)", "Floor (2)"...) que ficam FORA das paredes.
+    // O tile principal "Floor" cobre o interior da sala; os extras só causavam piso duplicado
+    // (z-fighting) com o corredor e as salas vizinhas.
+    void RemoverPisosExtras(GameObject sala)
+    {
+        if (sala == null) return;
+        foreach (Transform t in sala.GetComponentsInChildren<Transform>(true))
+        {
+            if (t.name.StartsWith("Floor ("))   // "Floor (1)", "Floor (2)", ... (mantém "Floor")
+                t.gameObject.SetActive(false);
+        }
+    }
+
+    // Painel de debug: mostra a posição (Z) de cada sala/corredor ativo para checar a marcha linear.
+    void OnGUI()
+    {
+        if (!mostrarDebug) return;
+
+        GUIStyle estilo = new GUIStyle(GUI.skin.box);
+        estilo.alignment = TextAnchor.UpperLeft;
+        estilo.fontSize = 14;
+        estilo.normal.textColor = Color.green;
+
+        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+        sb.AppendLine($"Salas: {chainRooms.Count} | atual: {currentRoomIndex} | look:{lookAhead} keep:{keepBehind}");
+        sb.AppendLine($"corredor=[{minComprimentoCorredor:F0},{maxComprimentoCorredor:F0}] escala=[{minScale:F2},{maxScale:F2}]");
+        for (int i = 0; i < chainRooms.Count; i++)
+        {
+            GameObject r = chainRooms[i];
+            string z = r != null ? r.transform.position.z.ToString("F1") : "DESTRUIDA";
+            string esc = r != null ? r.transform.lossyScale.x.ToString("F2") : "-";
+            bool temCorr = i < chainCorridors.Count && chainCorridors[i] != null;
+            sb.AppendLine($"[{i}] z={z} escala={esc} corredorEntrada={(temCorr ? "SIM" : "nao")}");
+        }
+
+        GUI.Label(new Rect(10, 10, 430, 30 + 20 * (chainRooms.Count + 2)), sb.ToString(), estilo);
+    }
+
     void InitializeChain()
     {
         chainRooms.Clear();
         chainExitDoors.Clear();
         chainCeilings.Clear();
+        chainCorridors.Clear();
         chainTriggers.Clear();
         currentRoomIndex = 0;
 
         // Altura do piso da sala original — todas as salas serão niveladas nesta altura
         Transform room0Floor = FindChildRecursive(officeParent.transform, "Floor");
         baseFloorY = room0Floor != null ? room0Floor.position.y : 0f;
+
+        // Mede a largura/altura base da sala (para dimensionar o corredor proporcionalmente)
+        MedirDimensoesBase();
 
         // A sala só tem UMA parede com porta (a da frente). O encadeamento conecta a parede da
         // porta (WallDoor) da sala atual à parede traseira (PlainWall) da próxima — esta última é
@@ -117,9 +253,22 @@ public class OfficeReplicator : MonoBehaviour
         chainRooms.Add(officeParent);
         chainExitDoors.Add(room0Exit != null ? room0Exit.gameObject : null);
         chainCeilings.Add(null);
+        chainCorridors.Add(null);
         chainTriggers.Add(null);
 
         EnsureRoomsAhead();
+    }
+
+    // Mede largura (X) e altura (Y) aproximadas da sala original a partir das paredes,
+    // para dimensionar os corredores de forma proporcional.
+    void MedirDimensoesBase()
+    {
+        Transform esq = FindChildRecursive(officeParent.transform, "WallWindow");   // parede esquerda
+        Transform dir = FindChildRecursive(officeParent.transform, "PlainWall (1)"); // parede direita
+        if (esq != null && dir != null)
+            baseLarguraSala = Mathf.Abs(dir.position.x - esq.position.x);
+        baseLarguraSala = Mathf.Clamp(baseLarguraSala, 6f, 14f);
+        baseAlturaSala = 3f; // altura típica do escritório
     }
 
     void SetupInteractiveDoor(GameObject door)
@@ -215,27 +364,46 @@ public class OfficeReplicator : MonoBehaviour
             return null;
         }
 
-        // 3. Alinhamento por TRANSLAÇÃO PURA (sem rotação -> todas as salas mantêm a mesma
-        //    orientação, formando um corredor reto). Usa posições de mundo (robusto a escala):
-        //    - X/Z: encaixa a parede traseira (PlainWall) da nova sala na parede da porta
-        //      (WallDoor / exitConnector) da sala atual. A nova sala se estende para o lado oposto.
-        //    - Y: nivela o piso da nova sala na altura do piso da sala original (baseFloorY),
-        //      evitando degraus entre salas mesmo com escala uniforme diferente.
+        // 3. Constrói o CORREDOR entre a sala atual e a nova. Ele parte da parede da porta
+        //    (exitConnector) da sala atual e cresce na direção de saída (centro -> porta).
+        Vector3 inicioCorredor = exitConnector.transform.position;
+        Vector3 dirCrescimento = inicioCorredor - currentOffice.transform.position;
+        dirCrescimento.y = 0f;
+        if (dirCrescimento.sqrMagnitude < 0.0001f) dirCrescimento = Vector3.back;
+        dirCrescimento.Normalize();
+
+        float comprimento = Random.Range(minComprimentoCorredor, maxComprimentoCorredor);
+        // Largura/altura proporcionais à sala ATUAL (de onde se sai), para a emenda ficar limpa
+        float escalaAtual = currentOffice.transform.lossyScale.x;
+        float larguraCorredor = baseLarguraSala * escalaAtual;
+        float alturaCorredor = baseAlturaSala * escalaAtual;
+
+        GameObject corredor = ConstruirCorredor(inicioCorredor, dirCrescimento, comprimento,
+            larguraCorredor, alturaCorredor, currentOffice);
+
+        // Fim do corredor (mundo, no nível do piso) onde a nova sala se encaixa
+        Vector3 fimCorredor = new Vector3(inicioCorredor.x, baseFloorY, inicioCorredor.z)
+                              + dirCrescimento * comprimento;
+
+        // 4. Alinhamento por TRANSLAÇÃO PURA (sem rotação -> corredor reto). Encaixa a parede
+        //    traseira (PlainWall) da nova sala no FIM do corredor; nivela o piso em baseFloorY.
         Vector3 delta;
-        delta.x = exitConnector.transform.position.x - backWallT.position.x;
-        delta.z = exitConnector.transform.position.z - backWallT.position.z;
+        delta.x = fimCorredor.x - backWallT.position.x;
+        delta.z = fimCorredor.z - backWallT.position.z;
         delta.y = baseFloorY - (floorT != null ? floorT.position.y : nextOffice.transform.position.y);
         nextOffice.transform.position += delta;
 
-        // Posição mundial da emenda (parede da porta da sala atual) para posicionar o trigger
-        Vector3 entryDoorPos = exitConnector.transform.position;
+        // Posição da emenda (fim do corredor) para posicionar o trigger de entrada
+        Vector3 entryDoorPos = fimCorredor;
 
-        // 4. Remove a parede traseira (PlainWall) da nova sala para liberar a passagem vinda da
-        //    sala atual (a parede da porta da sala atual fica na emenda).
+        // 5. Remove a parede traseira (PlainWall) da nova sala para liberar a passagem do corredor.
         Destroy(backWallT.gameObject);
 
-        // 5. A porta da frente da nova sala vira interativa (é a saída para a próxima sala)
+        // 6. A porta da frente da nova sala vira interativa (é a saída para a próxima sala)
         if (doorT != null) SetupInteractiveDoor(doorT.gameObject);
+
+        // 7. Varia o layout de móveis para a sala não parecer idêntica às outras
+        AplicarVariacaoDeSala(nextOffice);
 
         // Próxima saída = parede da frente (WallDoor) desta nova sala
         GameObject newExitDoor = frontWallT.gameObject;
@@ -249,14 +417,85 @@ public class OfficeReplicator : MonoBehaviour
             office = nextOffice,
             exitDoor = newExitDoor,
             ceiling = nextCeiling,
+            corridor = corredor,
             entryDoorPos = entryDoorPos,
             rotation = nextOffice.transform.rotation
         };
     }
 
+    // Constrói um corredor reto (piso, teto e duas paredes laterais) reaproveitando os MATERIAIS
+    // do escritório, em geometria primitiva (caixas) com dimensões exatas — garante alinhamento e
+    // passagem sem gaps. Não é filho de sala escalada (evita herdar escala); é destruído no cull.
+    GameObject ConstruirCorredor(Vector3 inicio, Vector3 dir, float comprimento,
+        float largura, float altura, GameObject salaRef)
+    {
+        GameObject corr = new GameObject("Corredor");
+        corr.transform.position = new Vector3(inicio.x, baseFloorY, inicio.z);
+        corr.transform.rotation = Quaternion.LookRotation(dir, Vector3.up); // +Z local = direção
+
+        Material matPiso = PegarMaterialDe(salaRef, "Floor");
+        Material matParede = PegarMaterialDe(salaRef, "PlainWall (1)");
+        if (matParede == null) matParede = PegarMaterialDe(salaRef, "WallDoor");
+        Material matTeto = null;
+        GameObject teto = FindCeiling();
+        if (teto != null) { Renderer r = teto.GetComponentInChildren<Renderer>(); if (r != null) matTeto = r.sharedMaterial; }
+        if (matTeto == null) matTeto = matParede;
+
+        float e = espessuraCorredor;
+        float meio = comprimento * 0.5f;
+
+        CriarCaixaCorredor(corr.transform, "Piso", new Vector3(0, -e * 0.5f, meio),
+            new Vector3(largura, e, comprimento), matPiso);
+        CriarCaixaCorredor(corr.transform, "Teto", new Vector3(0, altura + e * 0.5f, meio),
+            new Vector3(largura, e, comprimento), matTeto);
+        CriarCaixaCorredor(corr.transform, "ParedeEsq", new Vector3(-largura * 0.5f, altura * 0.5f, meio),
+            new Vector3(e, altura, comprimento), matParede);
+        CriarCaixaCorredor(corr.transform, "ParedeDir", new Vector3(largura * 0.5f, altura * 0.5f, meio),
+            new Vector3(e, altura, comprimento), matParede);
+
+        return corr;
+    }
+
+    void CriarCaixaCorredor(Transform pai, string nome, Vector3 localPos, Vector3 localScale, Material mat)
+    {
+        GameObject caixa = GameObject.CreatePrimitive(PrimitiveType.Cube); // já vem com BoxCollider
+        caixa.name = nome;
+        caixa.transform.SetParent(pai, false);
+        caixa.transform.localPosition = localPos;
+        caixa.transform.localScale = localScale;
+        Renderer rend = caixa.GetComponent<Renderer>();
+        if (rend != null && mat != null) rend.sharedMaterial = mat;
+    }
+
+    Material PegarMaterialDe(GameObject sala, string nomeFilho)
+    {
+        if (sala == null) return null;
+        Transform t = FindChildRecursive(sala.transform, nomeFilho);
+        if (t == null) return null;
+        Renderer r = t.GetComponentInChildren<Renderer>();
+        return r != null ? r.sharedMaterial : null;
+    }
+
+    // Oculta aleatoriamente clusters de móveis para variar o layout entre salas (sem assets novos).
+    void AplicarVariacaoDeSala(GameObject sala)
+    {
+        if (chanceRemoverMovel <= 0f) return;
+        string[] alvos = { "DeskBase", "OfficeChair", "Archive", "Closet", "TrashCan", "Board" };
+        foreach (Transform t in sala.GetComponentsInChildren<Transform>(true))
+        {
+            string n = t.name;
+            bool ehMovel = false;
+            foreach (string a in alvos) { if (n.StartsWith(a)) { ehMovel = true; break; } }
+            if (ehMovel && Random.value < chanceRemoverMovel)
+                t.gameObject.SetActive(false);
+        }
+    }
+
     // Garante que existam 'lookAhead' salas geradas à frente da sala atual do jogador
     void EnsureRoomsAhead()
     {
+        List<int> novas = new List<int>();
+
         while (chainRooms.Count - 1 < currentRoomIndex + lookAhead)
         {
             int lastIdx = chainRooms.Count - 1;
@@ -273,7 +512,25 @@ public class OfficeReplicator : MonoBehaviour
             chainRooms.Add(r.office);
             chainExitDoors.Add(r.exitDoor); // pode ser null (sala sem Porta B encerra a cadeia)
             chainCeilings.Add(r.ceiling);
+            chainCorridors.Add(r.corridor);
             chainTriggers.Add(AddRoomTrigger(newIndex, r.entryDoorPos, r.rotation, r.office));
+            novas.Add(newIndex);
+        }
+
+        if (novas.Count > 0)
+        {
+            // Refaz o NavMesh ANTES de spawnar os demônios (para o SamplePosition funcionar)
+            RebakeNavMesh();
+            foreach (int idx in novas)
+            {
+                if (GerenciadorDemonios.Instance != null && chainRooms[idx] != null)
+                {
+                    Vector3 centro = new Vector3(chainRooms[idx].transform.position.x,
+                                                 baseFloorY + 1f,
+                                                 chainRooms[idx].transform.position.z);
+                    GerenciadorDemonios.Instance.AoGerarSala(chainRooms[idx], idx, centro);
+                }
+            }
         }
     }
 
@@ -285,21 +542,57 @@ public class OfficeReplicator : MonoBehaviour
         CullBehind();
     }
 
-    // Remove salas (com seu teto e trigger, que são filhos) muito atrás do jogador
+    // Remove salas (com teto/trigger filhos) e o corredor de entrada muito atrás do jogador
     void CullBehind()
     {
         int cullMax = currentRoomIndex - keepBehind - 1;
+        bool removeu = false;
         // Começa em 1: a sala original (índice 0) é o template de clonagem e nunca é destruída
         for (int i = 1; i <= cullMax && i < chainRooms.Count; i++)
         {
             if (chainRooms[i] != null)
             {
                 Destroy(chainRooms[i]); // teto e trigger são filhos -> destruídos junto
+                if (chainCorridors[i] != null) Destroy(chainCorridors[i]); // corredor é objeto raiz
                 chainRooms[i] = null;
                 chainExitDoors[i] = null;
                 chainCeilings[i] = null;
+                chainCorridors[i] = null;
                 chainTriggers[i] = null;
+                removeu = true;
             }
+        }
+        if (removeu) RebakeNavMesh();
+    }
+
+    // Recalcula o NavMesh cobrindo as salas/corredores ativos
+    void RebakeNavMesh()
+    {
+        if (navRuntime == null) return;
+        Bounds? limites = CalcularLimitesAtivos();
+        if (limites.HasValue) navRuntime.Rebake(limites.Value);
+    }
+
+    // Limites (mundo) que englobam os renderers de todas as salas e corredores ativos
+    Bounds? CalcularLimitesAtivos()
+    {
+        bool achou = false;
+        Bounds b = new Bounds();
+        for (int i = 0; i < chainRooms.Count; i++)
+        {
+            EngolirRenderers(chainRooms[i], ref b, ref achou);
+            if (i < chainCorridors.Count) EngolirRenderers(chainCorridors[i], ref b, ref achou);
+        }
+        return achou ? b : (Bounds?)null;
+    }
+
+    void EngolirRenderers(GameObject go, ref Bounds b, ref bool achou)
+    {
+        if (go == null) return;
+        foreach (Renderer r in go.GetComponentsInChildren<Renderer>())
+        {
+            if (!achou) { b = r.bounds; achou = true; }
+            else b.Encapsulate(r.bounds);
         }
     }
 
